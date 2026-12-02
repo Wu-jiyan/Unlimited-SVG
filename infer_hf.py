@@ -38,7 +38,7 @@ if len(weights) == 1:
 model = AutoModel.from_pretrained(
     model_path, trust_remote_code=True, use_safetensors=True,
     torch_dtype=torch.bfloat16, attn_implementation="eager", **options,
-).eval().cuda()
+).eval().to(torch.bfloat16).cuda()
 original_generate = model.generate
 
 def generate(*args, **kwargs):

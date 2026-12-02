@@ -42,6 +42,13 @@
                   </n-upload-dragger>
                 </n-upload>
                 <div style="margin-top: 8px; display: flex; align-items: center; gap: 8px;">
+                  <n-text depth="3" style="font-size: 12px; flex-shrink: 0;">模式</n-text>
+                  <n-radio-group v-model:value="tileMode" size="small">
+                    <n-radio-button value="whole">整图</n-radio-button>
+                    <n-radio-button value="tiles">分片(2×2 更细致)</n-radio-button>
+                  </n-radio-group>
+                </div>
+                <div style="margin-top: 8px; display: flex; align-items: center; gap: 8px;">
                   <n-text depth="3" style="font-size: 12px; flex-shrink: 0;">采样温度</n-text>
                   <n-select v-model:value="tempSel" size="tiny" :options="tempOpts" style="width: 200px;" />
                 </div>
@@ -188,6 +195,7 @@ const streamTail = ref('')
 const modelLoaded = ref(false)
 const clearedByUser = ref(false)   // 用户点了"重新上传"后, 抑制 SSE 快照把旧图回填
 const tempSel = ref(0)
+const tileMode = ref('whole')
 const tempOpts = [
   { label: '贪婪(精确,默认)', value: 0 },
   { label: '0.6(照片推荐)', value: 0.6 },
@@ -293,6 +301,7 @@ function customUpload({ file }) {
   const fd = new FormData()
   fd.append('file', file.file, file.name)
   fd.append('temp', String(tempSel.value))
+  fd.append('mode', tileMode.value)
   if (inputOriginal.value) URL.revokeObjectURL(inputOriginal.value)
   clearedByUser.value = false
   inputOriginal.value = URL.createObjectURL(file.file)   // 上传即显原图

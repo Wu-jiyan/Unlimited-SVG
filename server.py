@@ -430,9 +430,41 @@ class CancelCriteria:
     def __call__(self, input_ids, scores, **kw):
         return bool(ST.get("cancel"))
 
+def _repair_tags(svg):
+    """标签栈修复: 丢弃不匹配的闭合标签, 末尾补齐未闭合标签"""
+    out, stack, pos = [], [], 0
+    for m in re.finditer(r"<[^>]+>", svg):
+        out.append(svg[pos:m.start()])
+        tag = m.group(0)
+        pos = m.end()
+        nm = re.match(r"</?\s*([\w:.-]+)", tag)
+        name = nm.group(1) if nm else None
+        if tag.startswith("</"):
+            if name and stack and stack[-1] == name:
+                stack.pop()
+                out.append(tag)
+            elif name and name in stack:
+                while stack and stack[-1] != name:
+                    stack.pop()
+                stack.pop()
+                out.append(tag)
+            # 否则丢弃孤儿闭合标签
+        elif tag.rstrip().endswith("/>") or tag.startswith("<?"):
+            out.append(tag)
+        else:
+            if name:
+                stack.append(name)
+            out.append(tag)
+    out.append(svg[pos:])
+    for name in reversed(stack):
+        out.append("</%s>" % name)
+    return "".join(out)
+
+
 def _dedupe_attrs(svg):
-    """清洗模型偶发的 invalid XML: 剥离泄漏的 <!--...> 碎块 + 去重同名属性"""
-    svg = re.sub(r"<!--\s*[^>]*>", " ", svg)      # 模型把注释碎片混进标签
+    """清洗模型偶发的 invalid XML: 属性内混入 <!-- 时截断闭合, 剥离注释碎块与特殊 token 残留"""
+    svg = re.sub(r'=\s*"([^"]*)<!--[^>]*>', '="\\1"/>', svg)   # 属性值里混进 <!-- → 补引号闭合标签
+    svg = re.sub(r"<!--\s*[^>]*>", " ", svg)      # 其余 <!-- 碎片
     svg = re.sub(r"<\|[^|]*\|>", "", svg)          # 特殊 token 残留
     def fix_tag(m):
         tag = m.group(0)
@@ -448,7 +480,27 @@ def _dedupe_attrs(svg):
     return re.sub(r"<[a-zA-Z][^>]*>", fix_tag, svg)
 
 
-def run_job(job_id, src_path, temp=0.0):
+def _merge_tiles(texts, grid=2, tile=1024, total=2048):
+    """分片 SVG 合成: 每片坐标平移到所属象限, id 加前缀防串"""
+    parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">'
+             % (total, total, total, total)]
+    for k, ts in enumerate(texts):
+        if not ts:
+            continue
+        body = re.sub(r"^\s*<svg[^>]*>", "", ts)
+        body = re.sub(r"</svg>\s*$", "", body)
+        body = re.sub(r"</?svg\b[^>]*>", "", body)   # 剥掉片内嵌套的 svg 标签 (防合并后闭合错位)
+        pfx = "t%d_" % k
+        body = re.sub(r'id="([^"]+)"', lambda m: 'id="%s%s"' % (pfx, m.group(1)), body)
+        body = re.sub(r'url\(#([^)]+)\)', lambda m: 'url(#%s%s)' % (pfx, m.group(1)), body)
+        body = re.sub(r'href="#([^"]+)"', lambda m: 'href="#%s%s"' % (pfx, m.group(1)), body)
+        i, j = divmod(k, grid)
+        parts.append('<g transform="translate(%d,%d)">%s</g>' % (i * tile, j * tile, body))
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def run_job(job_id, src_path, temp=0.0, mode="whole"):
     global JOB_DIR
     job_dir = UPLOADS / job_id
     job_dir.mkdir(exist_ok=True)
@@ -487,7 +539,67 @@ def run_job(job_id, src_path, temp=0.0):
         set_state(preprocess_sec=round(t_pre - t_load, 2), input_ready=True, input_stamp=int(t0),
                   _pre_end=t_pre)
 
-        if ENGINE["ok"]:
+        if mode == "tiles" and ENGINE["ok"]:
+            # 分片模式: 2×2 象限逐片生成, 再拼合 (每片生成更短, 退化风险更低, 细节相对更足)
+            eng = ENGINE["engine"]
+            model = MODEL["model"]
+            PARTIAL["text"] = ""; PARTIAL["closed"] = False
+            tile_texts = []
+            for tk in range(4):
+                x, y = (tk % 2) * 1024, (tk // 2) * 1024
+                t_img = job_dir / ("tile_%d.png" % tk)
+                with Image.open(prepared) as pim:
+                    pim.crop((x, y, x + 1024, y + 1024)).save(t_img)
+                set_state(stage="encode", tile=tk + 1, tiles=4,
+                          encode_sec=round(time.time() - t_pre, 2), tokens=0,
+                          svg_closed=False, path_count=0)
+                def _tile_progress(n, text, dt, _tk=tk):
+                    with LOCK:
+                        ST["tokens"] = n
+                        ST["tail"] = ("分片 %d/4: " % (_tk + 1)) + text[-1000:]
+                        ST["svg_closed"] = "</svg>" in text
+                        ST["path_count"] = len(re.findall(r"<path[\s>]", text))
+                        PARTIAL["text"] = text
+                        PARTIAL["closed"] = "</svg>" in text
+                        if n > 6000 and "</svg>" not in text:
+                            ST["cancel"] = True   # 该分片退化, 提前止损触发重试
+                def _tile_gen(*args, **kwargs):
+                    input_ids = kwargs.get("input_ids") or args[0]
+                    text, dec_s, ntok, gen_ids, cancelled = eng.generate(
+                        input_ids, kwargs.get("images"), kwargs.get("images_seq_mask"),
+                        kwargs.get("images_spatial_crop"),
+                        on_progress=_tile_progress, cancel_fn=lambda: bool(ST.get("cancel")),
+                        temp=temp)
+                    return torch.cat([input_ids, gen_ids.view(1, -1).to(input_ids.device)], dim=1)
+                best = ""
+                for attempt in range(2):
+                    set_state(cancel=False)
+                    model.generate = _tile_gen
+                    try:
+                        with torch.inference_mode():
+                            raw_k = model.infer(
+                                tokenizer, prompt="<image> SVG:", image_file=str(t_img),
+                                output_path=str(job_dir), base_size=2048, image_size=2048,
+                                crop_mode=False, eval_mode=True)
+                    finally:
+                        model.generate = MODEL["orig_generate"]
+                    mm = re.search(r"<svg\b.*?</svg>", raw_k or "", re.DOTALL)
+                    if mm is None:
+                        cut = (raw_k or "").rfind(">")
+                        raw_k = (raw_k or "")[:cut + 1] + "\n</svg>" if cut > 0 else ""
+                        mm = re.search(r"<svg\b.*?</svg>", raw_k, re.DOTALL)
+                    if mm:
+                        cand = _repair_tags(_dedupe_attrs(mm.group()))
+                        try:
+                            ElementTree.fromstring(cand)
+                            best = cand
+                            break          # 该分片清洗后合法, 通过
+                        except Exception:
+                            best = best or mm.group()
+                tile_texts.append(best)
+            raw = _merge_tiles(tile_texts)
+            set_state(stage="post", _decode_end=time.time(), cancel=False)
+        elif ENGINE["ok"]:
             # CUDA Graph 引擎路径
             eng = ENGINE["engine"]
             PARTIAL["text"] = ""; PARTIAL["closed"] = False
@@ -572,7 +684,7 @@ def run_job(job_id, src_path, temp=0.0):
             ElementTree.fromstring(svg)
         except Exception as pe:
             # 模型偶发输出轻微不合法(如重复属性): 尝试去重同名属性后重解析
-            fixed = _dedupe_attrs(svg)
+            fixed = _repair_tags(_dedupe_attrs(svg))
             try:
                 ElementTree.fromstring(fixed)
                 svg = fixed
@@ -720,13 +832,22 @@ class Handler(BaseHTTPRequestHandler):
             name = "image.png"
             content = None
             job_temp = 0.0
+            job_mode = "whole"
             for part in body.split(b"--" + boundary):
-                if b"filename=" not in part and b'name="temp"' in part and b"\r\n\r\n" in part:
-                    _, _, payload = part.partition(b"\r\n\r\n")
+                head, _, payload = part.partition(b"\r\n\r\n")
+                if b"filename=" in head:
+                    continue
+                nm = re.search(rb'name="([^"]+)"', head)
+                if not nm:
+                    continue
+                val = payload.strip().split(b"\r\n")[0].decode("utf-8", "ignore")
+                if nm.group(1) == b"temp":
                     try:
-                        job_temp = float(payload.strip().split(b"\r\n")[0].decode("utf-8", "ignore"))
+                        job_temp = float(val)
                     except Exception:
                         job_temp = 0.0
+                elif nm.group(1) == b"mode" and val in ("whole", "tiles"):
+                    job_mode = val
             for part in body.split(b"--" + boundary):
                 if b"filename=" in part and b"\r\n\r\n" in part:
                     head, _, payload = part.partition(b"\r\n\r\n")
@@ -741,8 +862,8 @@ class Handler(BaseHTTPRequestHandler):
             src = UPLOADS / f"src_{job_id}_{name}"
             src.write_bytes(content)
             JOB_DIR = UPLOADS / job_id
-            threading.Thread(target=run_job, args=(job_id, src, job_temp), daemon=True).start()
-            return self._json({"ok": True, "job": job_id, "temp": job_temp})
+            threading.Thread(target=run_job, args=(job_id, src, job_temp, job_mode), daemon=True).start()
+            return self._json({"ok": True, "job": job_id, "temp": job_temp, "mode": job_mode})
         self._json({"error": "not found"}, 404)
 
 if __name__ == "__main__":

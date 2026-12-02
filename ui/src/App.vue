@@ -44,8 +44,9 @@
                 <div style="margin-top: 8px; display: flex; align-items: center; gap: 8px;">
                   <n-text depth="3" style="font-size: 12px; flex-shrink: 0;">模式</n-text>
                   <n-radio-group v-model:value="tileMode" size="small">
-                    <n-radio-button value="whole">整图</n-radio-button>
-                    <n-radio-button value="tiles">分片(2×2 更细致)</n-radio-button>
+                    <n-radio-button value="whole">整图(引擎)</n-radio-button>
+                    <n-radio-button value="tiles">分片(2×2)</n-radio-button>
+                    <n-radio-button value="official">质量优先(官方路径)</n-radio-button>
                   </n-radio-group>
                 </div>
                 <div style="margin-top: 8px; display: flex; align-items: center; gap: 8px;">
@@ -114,6 +115,7 @@
                 </n-steps>
 
                 <n-alert v-if="job.error" type="error" style="margin-top: 14px;" title="出错了">{{ job.error }}</n-alert>
+                <n-alert v-else-if="job.note" type="info" style="margin-top: 14px;">{{ job.note }}</n-alert>
                 <n-alert v-else-if="st.parseWarning" type="warning" style="margin-top: 14px;">
                   模型输出轻微不合法({{ st.parseWarning }}),浏览器仍可正常渲染
                 </n-alert>
@@ -179,7 +181,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { darkTheme } from 'naive-ui'
 
-const job = reactive({ status: 'idle', error: '', cancelled: false, running: false })
+const job = reactive({ status: 'idle', error: '', cancelled: false, running: false, note: '' })
 const st = reactive({
   tokens: 0, tpsNow: 0, tpsAvg: 0, decodeSec: 0, encodeSec: 0, preprocessSec: 0,
   modelLoadSec: 0, totalSec: 0, svgClosed: false, pathCount: 0, textCount: 0, stage: '',
@@ -257,7 +259,7 @@ function renderPreview(raw) {
 }
 
 function applySnapshot(d) {
-  Object.assign(job, { status: d.status, error: d.error || '', cancelled: !!d.cancelled,
+  Object.assign(job, { status: d.status, error: d.error || '', cancelled: !!d.cancelled, note: d.note || '',
     running: d.status === 'running' || d.status === 'post' })
   Object.assign(st, {
     tokens: d.tokens, tpsNow: d.tps_now, tpsAvg: d.tps_avg, decodeSec: d.decode_sec,

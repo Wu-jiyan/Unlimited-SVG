@@ -28,7 +28,7 @@ ST = {
     "preprocess_sec": 0, "encode_sec": 0, "decode_sec": 0, "total_sec": 0,
     "svg_closed": False, "path_count": 0, "text_count": 0,
     "tail": "", "model_loaded": False, "input_ready": False, "input_stamp": 0,
-    "job_id": "",
+    "note": "", "job_id": "",
 }
 LOCK = threading.Lock()
 GPU = {"util": 0, "memUsed": 0, "memTotal": 24564}
@@ -512,7 +512,7 @@ def run_job(job_id, src_path, temp=0.0, mode="whole"):
         set_state(status="running", stage="model", error="", cancelled=False,
                   tokens=0, tps_now=0, tps_avg=0, decode_sec=0, encode_sec=0,
                   preprocess_sec=0, model_load_sec=0, total_sec=0, svg_closed=False,
-                  path_count=0, text_count=0, tail="", job_id=job_id, cancel=False,
+                  path_count=0, text_count=0, tail="", job_id=job_id, cancel=False, note="",
                   input_ready=False, decode_t0=0, _decode_end=0, _tps_t0=0,
                   _tps_last=0, _engine_cancelled=False)
 
@@ -539,7 +539,45 @@ def run_job(job_id, src_path, temp=0.0, mode="whole"):
         set_state(preprocess_sec=round(t_pre - t_load, 2), input_ready=True, input_stamp=int(t0),
                   _pre_end=t_pre)
 
-        if mode == "tiles" and ENGINE["ok"]:
+        if mode == "official" and MODEL["model"] is not None:
+            # 质量优先: 官方 eager 路径 (sdpa/eager 原生注意力, 数值与官方一致, 较慢)
+            model = MODEL["model"]
+            PARTIAL["text"] = ""; PARTIAL["closed"] = False
+
+            def _off_progress(n, text, dt):
+                with LOCK:
+                    ST["tokens"] = n
+                    ST["tail"] = text[-1200:]
+                    ST["svg_closed"] = "</svg>" in text
+                    ST["path_count"] = len(re.findall(r"<path[\s>]", text))
+                    PARTIAL["text"] = text
+                    PARTIAL["closed"] = "</svg>" in text
+                    if not ST.get("encode_sec"):
+                        ST["encode_sec"] = round(time.time() - ST.get("_pre_end", time.time()), 2)
+                        ST["stage"] = "decode"
+
+            streamer = CountStreamer(tokenizer)
+
+            def official_generate(*args, **kwargs):
+                kwargs.pop("temperature", None)
+                kwargs.update(max_new_tokens=30000, do_sample=False, no_repeat_ngram_size=0,
+                              repetition_penalty=1, streamer=streamer,
+                              stopping_criteria=[CancelCriteria()])
+                set_state(stage="encode")
+                return MODEL["orig_generate"](*args, **kwargs)
+
+            model.generate = official_generate
+            try:
+                with torch.inference_mode():
+                    raw = model.infer(
+                        tokenizer, prompt="<image> SVG:", image_file=str(prepared),
+                        output_path=str(job_dir), base_size=2048, image_size=2048,
+                        crop_mode=False, eval_mode=True,
+                    )
+            finally:
+                model.generate = MODEL["orig_generate"]
+            set_state(stage="post", _decode_end=time.time())
+        elif mode == "tiles" and ENGINE["ok"]:
             # 分片模式: 2×2 象限逐片生成, 再拼合 (每片生成更短, 退化风险更低, 细节相对更足)
             eng = ENGINE["engine"]
             model = MODEL["model"]
@@ -639,6 +677,31 @@ def run_job(job_id, src_path, temp=0.0, mode="whole"):
                 )
             finally:
                 model.generate = MODEL["orig_generate"]
+            # 退化检测: 特殊 token 循环(如 "2,2,2" / <|begin|> 重复) → 自动切官方路径重试
+            degenerate = len(re.findall(r"<[\uff5c|][^>]*[\uff5c|]>", raw or "")) > 3
+            if degenerate:
+                set_state(status="running", stage="encode", note="引擎输出退化, 已切换官方路径重试(较慢, 约 5 分钟), 请耐心等待")
+                print("[engine] degenerate output detected, retrying via official eager path", flush=True)
+                streamer = CountStreamer(tokenizer)
+
+                def retry_generate(*args, **kwargs):
+                    kwargs.pop("temperature", None)
+                    kwargs.update(max_new_tokens=30000, do_sample=False, no_repeat_ngram_size=0,
+                                  repetition_penalty=1, streamer=streamer,
+                                  stopping_criteria=[CancelCriteria()])
+                    set_state(stage="encode")
+                    return MODEL["orig_generate"](*args, **kwargs)
+
+                model.generate = retry_generate
+                try:
+                    with torch.inference_mode():
+                        raw = model.infer(
+                            tokenizer, prompt="<image> SVG:", image_file=str(prepared),
+                            output_path=str(job_dir), base_size=2048, image_size=2048,
+                            crop_mode=False, eval_mode=True,
+                        )
+                finally:
+                    model.generate = orig_generate
         else:
             # eager 回退路径 (原 generate + 轻量流式)
             streamer = CountStreamer(tokenizer)
@@ -846,7 +909,7 @@ class Handler(BaseHTTPRequestHandler):
                         job_temp = float(val)
                     except Exception:
                         job_temp = 0.0
-                elif nm.group(1) == b"mode" and val in ("whole", "tiles"):
+                elif nm.group(1) == b"mode" and val in ("whole", "tiles", "official"):
                     job_mode = val
             for part in body.split(b"--" + boundary):
                 if b"filename=" in part and b"\r\n\r\n" in part:

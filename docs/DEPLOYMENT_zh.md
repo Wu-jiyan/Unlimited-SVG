@@ -1,3 +1,5 @@
+[English](DEPLOYMENT.md) | 简体中文
+
 # Unlimited-SVG 本地部署说明 (RTX 4090 / Windows)
 
 ## 项目本体
@@ -15,12 +17,12 @@ E:\Unlimited-SVG\
 ├─ runtime\Python312\              # 项目级 Python 3.12.10(不进 PATH,不动 conda)
 ├─ runtime\wheels\                 # torch 2.6.0+cu124 / torchvision 0.21.0+cu124
 ├─ test_image.png                  # 内置测试图
-├─ 转绘.bat                        # 一键转绘:把图片拖到这个 bat 上
-└─ README-部署说明.md              # 本文件
+├─ svg-cli.bat                      # 一键转绘:把图片拖到这个 bat 上
+└─ docs\DEPLOYMENT_zh.md            # 本文件
 ```
 
 ## 可视化工作台(推荐入口)
-双击 **`转绘工作台.bat`** → 自动起后端(端口 8765)并打开浏览器 **http://127.0.0.1:8765**
+双击 **`workbench.bat`** → 自动起后端(端口 8765)并打开浏览器 **http://127.0.0.1:8765**
 - Naive UI(Vue3)面板,全程可视:**上传 → 预处理 → 视觉编码 → SVG 解码 → 后处理** 步骤条
 - 实时:token 数 / 30k 预算进度条、瞬时+平均解码速度(tok/s)、各阶段耗时、显存/GPU 占用
 - 流式输出日志、`</svg>` 闭合检测、path/text 元素计数、结果预览 + 下载、**取消按钮**
@@ -29,7 +31,7 @@ E:\Unlimited-SVG\
 - 后端首次转换时才加载模型(约 17s),之后常驻;前端 `ui/src` 可改,`pnpm exec vite build` 重建
 
 ## 使用(转绘)
-- **图形界面**:把任意图片(png/jpg/webp...)拖到 `转绘.bat` 上
+- **图形界面**:把任意图片(png/jpg/webp...)拖到 `svg-cli.bat` 上
 - **命令行**:`runtime\Python312\python.exe infer_hf.py <图片路径>`
 - 输出:`<图片名>_unlimitedsvg.svg` 保存在图片同目录(`.txt` 为原始输出,失败时排查用)
 - **实测(4090,2026-12-01)**:工作台常驻后约 **12~14s/张**(解码 10.8s @ **~123 tok/s**);

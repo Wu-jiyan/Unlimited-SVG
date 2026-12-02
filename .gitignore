@@ -1,37 +1,17 @@
-# Python bytecode
-__pycache__/
-*.py[cod]
-*$py.class
-
-# Virtual environments
-.venv/
-venv/
-env/
-ENV/
-
-# Build and packaging
-build/
-dist/
-*.egg-info/
-.eggs/
-
-# Test and coverage
-.pytest_cache/
-.coverage
-htmlcov/
-
-# Tool caches
-.mypy_cache/
-.ruff_cache/
-.ipynb_checkpoints/
-
-# Local runtime outputs
-outputs/
-log/
+# Model weights & HF snapshot (clone separately, see README)
+models/
+# Local Python runtime (project-local, see README)
+runtime/
+# Job artifacts
+uploads/
+results/
+logs/
 *.log
-
-# OS and editor files
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
+# Python
+__pycache__/
+*.pyc
+# UI build deps (build with: cd ui && pnpm install && pnpm build)
+ui/node_modules/
+# Experiment outputs
+bench_input.png
+ui/dist/

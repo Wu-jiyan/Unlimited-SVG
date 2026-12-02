@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <g id="background">
+    <path fill="#ffffff" d="M0 0H1024V1024H0Z"/>
+  </g>
+  <g id="rectangle">
+    <path fill="#80caf7" stroke="#4c6bf5" d="M99 99H602V402H99Z" stroke-width="3"/>
+  </g>
+  <g id="circle">
+    <path fill="#ffa500" stroke="#4c6bf5" d="M931 320A140 140 0 1 1 650 320 140 140 0 1 1 931 320Z" stroke-width="3"/>
+  </g>
+  <g id="title" font-size="16">
+    <text x="140" y="512" fill="#4d3693" font-family="Arial, Helvetica, sans-serif" font-size="56" font-weight="700" data-ocr="Unlimited-SVG Test">Unlimited-SVG Test</text>
+  </g>
+  <g id="underline">
+    <path fill="#4d69ff" d="M99 648H921V653H99Z"/>
+  </g>
+</svg>

@@ -33,6 +33,28 @@
 </div>
 
 
+## Local Workbench (this fork) / 本地工作台
+
+A single-machine workbench built on top of the official release: a web UI, a custom Triton-kernel + CUDA-Graph decode engine, and a full tuning report. Runs fully offline on one RTX 4090 (Windows), **no vLLM / no Linux required**.
+
+基于官方发布构建的单机工作台：Web UI + 自研 Triton 融合核 + CUDA Graph 解码引擎 + 完整调优报告。单张 RTX 4090（Windows）完全离线运行，**无需 vLLM / 无需 Linux**。
+
+| | stock `infer_hf.py` (fp32 eager) | this fork (bf16 + Triton kernels + CUDA Graph) |
+|---|---|---|
+| decode | ~12-14 s / image | **0.70 s / image** |
+| generation speed | ~90-100 tok/s | **~549 tok/s** |
+| VRAM | ~20+ GB (fp32 bug) | **14.4 GB** (fp8 KV + fp8 experts) |
+| end-to-end per image | ~25 s | **~1.5 s** |
+
+Highlights / 亮点:
+- **Web workbench UI** (Vue3 + Naive UI): stage progress, live token stream, VRAM/GPU meters, cancel — `转绘工作台.bat` one-click launch.
+- **Custom Triton kernels** (`fast_kernels.py`, `engine_kernels.py`): flash-decoding attention over an fp8 KV cache (only filled slots read), fused router (fp32 GEMV + softmax + iterative greedy top-k in one kernel), fused MoE (gate+up+silu+mul / down / weighted-sum, shared experts fused in), fused RMSNorm/RoPE — everything captured into one CUDA Graph, zero allocations in the decode loop.
+- **Bugs found & fixed**: the checkpoint has no safetensors `format` metadata so the model silently loads in fp32 (2× VRAM, ~2× slower); the "DeepseekV2" language tower is actually stock `LlamaAttention` (`use_mla=false`) despite the config — sdpa injectable.
+- **fp8 experiments (negative results documented)**: three fp8 implementations (native loads / manual u32 e4m3 decode / tl.dot tensor-core) all implemented and measured on triton-windows 3.2→3.4 — none beat bf16 at these shapes; archived in `engine_kernels_fp8.py` with the full analysis in `README-部署说明.md`.
+- **Precision**: bf16 throughout after fixing the fp32 load bug; the fp8 KV/experts are quantization-exact vs torch (bit-verified decode) — output SVGs remain structurally valid.
+
+Docs: **`README-部署说明.md`** (安装、架构、逐项调优实验记录、fp8 实验矩阵、已知边界). Drag-drop CLI: `转绘.bat`.
+
 ## Release
 
 - [2026/12/01] 🤝 Thanks to [AK](https://x.com/_akhaliq) and [Hugging Face](https://huggingface.co/) for creating a demo for us. It is now available at [Hugging Face Spaces](https://huggingface.co/spaces/akhaliq/Unlimited-SVG-ZeroGPU).

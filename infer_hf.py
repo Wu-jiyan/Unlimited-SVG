@@ -25,7 +25,8 @@ def flatten_alpha(image):
     return white
 
 
-model_path = snapshot_download(model_name)
+local_model = Path(__file__).resolve().parent / "models" / "Unlimited-SVG"
+model_path = str(local_model) if (local_model / "config.json").exists() else snapshot_download(model_name)
 tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
 options = {"low_cpu_mem_usage": True}
 weights = list(Path(model_path).glob("model*.safetensors"))
@@ -62,10 +63,12 @@ with TemporaryDirectory() as directory:
             crop_mode=False, eval_mode=True,
         )
 
-Path("output.txt").write_text(raw, encoding="utf-8")
+out_base = Path(image_path).resolve().parent / (Path(image_path).stem + "_unlimitedsvg")
+Path(str(out_base) + ".txt").write_text(raw, encoding="utf-8")
 match = re.search(r"<svg\b.*?</svg>", raw, re.DOTALL)
 if match is None:
-    raise RuntimeError("Incomplete SVG. See output.txt.")
+    raise RuntimeError("Incomplete SVG. See " + str(out_base) + ".txt")
 svg = match.group()
 ElementTree.fromstring(svg)
-Path("output.svg").write_text(svg, encoding="utf-8")
+Path(str(out_base) + ".svg").write_text(svg, encoding="utf-8")
+print("SVG saved: " + str(out_base) + ".svg")

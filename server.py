@@ -33,6 +33,7 @@ ST = {
 LOCK = threading.Lock()
 GPU = {"util": 0, "memUsed": 0, "memTotal": 24564}
 JOB_DIR = None
+PARTIAL = {"text": "", "closed": False}   # 解码中的部分 SVG 文本(实时预览用)
 
 def set_state(**kw):
     with LOCK:
@@ -57,7 +58,7 @@ threading.Thread(target=gpu_poll, daemon=True).start()
 # ---------------- 模型与推理 ----------------
 MODEL = {"model": None, "tokenizer": None, "orig_generate": None}
 ENGINE = {"engine": None, "ok": False}
-MAX_LEN = 8192
+MAX_LEN = 16384
 
 class GraphEngine:
     """CUDA Graph 定制解码引擎: StaticCache + SDPA + 批量 MoE, 一次捕获逐步 replay"""
@@ -84,13 +85,13 @@ class GraphEngine:
         self.ok_buf = torch.zeros(1280, dtype=torch.bfloat16, device="cuda")
         self.mid_buf = torch.zeros(8, 896, dtype=torch.bfloat16, device="cuda")
         self.slot_out = torch.zeros(8, 1280, dtype=torch.bfloat16, device="cuda")
-        self.p_m = torch.zeros(10, 32, dtype=torch.float32, device="cuda")
-        self.p_l = torch.zeros(10, 32, dtype=torch.float32, device="cuda")
-        self.p_acc = torch.zeros(10, 32, 128, dtype=torch.float32, device="cuda")
+        self.p_m = torch.zeros(10, 64, dtype=torch.float32, device="cuda")
+        self.p_l = torch.zeros(10, 64, dtype=torch.float32, device="cuda")
+        self.p_acc = torch.zeros(10, 64, 128, dtype=torch.float32, device="cuda")
         self.r_ids = torch.zeros(6, dtype=torch.int32, device="cuda")
         self.r_w32 = torch.zeros(6, dtype=torch.float32, device="cuda")
         self.eos_buf = torch.zeros(1, dtype=torch.int32, device="cuda")
-        self.ring_buf = torch.zeros(16384, dtype=torch.long, device="cuda")
+        self.ring_buf = torch.zeros(32768, dtype=torch.long, device="cuda")
         ar = torch.arange(max_len, device="cuda")
         self.mask_buf = torch.where(ar <= self.cp_buf[0], 0.0,
                                     torch.finfo(torch.bfloat16).min).view(1, 1, 1, max_len).to(torch.bfloat16)
@@ -98,6 +99,13 @@ class GraphEngine:
         self.graph = None
         self.ok = False
         self.eos_id = tokenizer.eos_token_id
+        self.temp = 0.0                       # 0 = 贪婪; >0 图内温度采样(官方建议照片类 0.5~0.8)
+        self.rand_buf = torch.rand(max_len, device="cuda")   # 每 job 预生成的随机数序列
+        # 采样时必须屏蔽的特殊 token (保留 EOS 以便正常终止)
+        _special = [i for i in tokenizer.all_special_ids if i != tokenizer.eos_token_id]
+        self.bad_ids = torch.tensor(_special, dtype=torch.long, device="cuda")
+        self.bad_mask = torch.zeros(129280, dtype=torch.bool, device="cuda")
+        self.bad_mask[self.bad_ids] = True   # 静态掩码: 图捕获兼容 (动态 index_put 不可捕获)
         for layer in model.model.layers:
             layer.self_attn.forward = self._make_attn_fwd(layer.self_attn, self.cp_buf, self.mask_buf)
 
@@ -141,9 +149,9 @@ class GraphEngine:
             ek._attn_split_kernel[(10, 32)](
                 self.oq_buf, self.kc[i], self.vc[i], self.pos_buf,
                 self.k_s[i], self.v_s[i], self.p_m, self.p_l, self.p_acc,
-                HD=128, MAXL=self.max_len, S=32, BKV=256)
+                HD=128, MAXL=self.max_len, S=64, BKV=256)
             ek._attn_combine_kernel[(10,)](
-                self.p_m, self.p_l, self.p_acc, self.attn_out, HD=128, S=32)
+                self.p_m, self.p_l, self.p_acc, self.attn_out, HD=128, S=64)
             o = F.linear(self.attn_out, d["o"])               # (1280,)
             if i == 0:
                 ek._add_rmsnorm_kernel[(1,)](h, o, d["n2"], self.x_buf, self.res_buf,
@@ -175,7 +183,14 @@ class GraphEngine:
                                          self.x_buf, self.stream_buf, 1e-6, H=1280, BLOCK=2048)
             x = self.x_buf
         logits = self.model.lm_head(x.view(1, 1, 1280))
-        self._tok = torch.argmax(logits[0], dim=-1)
+        if self.temp > 0:
+            # 图内温度采样: 屏蔽特殊 token → softmax→cumsum→按预生成随机数取分位
+            l1 = logits[0].view(-1).float().masked_fill(self.bad_mask, float("-inf"))
+            r = self.rand_buf[self.pos_buf].view(1)
+            cum = torch.cumsum(torch.softmax(l1 / self.temp, dim=-1), dim=-1)
+            self._tok = torch.searchsorted(cum, r, right=False).clamp_max(cum.shape[0] - 1)
+        else:
+            self._tok = torch.argmax(logits[0], dim=-1)
         self.eos_buf += (self._tok == self.eos_id).to(torch.int32)
         # 图内推进位置/令牌: 下一次 replay 直接就绪 (循环侧零额外提交)
         self.pos_buf += 1
@@ -196,8 +211,11 @@ class GraphEngine:
         self.ok = True
 
     def generate(self, input_ids, images, images_seq_mask, images_spatial_crop,
-                 max_new_tokens=30000, on_progress=None, cancel_fn=None):
+                 max_new_tokens=30000, on_progress=None, cancel_fn=None, temp=0.0):
         L = input_ids.shape[1]
+        self.temp = float(temp)
+        if self.temp > 0:
+            self.rand_buf.copy_(torch.rand_like(self.rand_buf))   # 每 job 新的随机序列
         dyn = DynamicCache()
         with torch.inference_mode():
             out = self.model.forward(
@@ -251,7 +269,7 @@ class GraphEngine:
                     if self.eos_buf.item():
                         break
                     if on_progress:
-                        ids_cpu = self.ring_buf[:step + 1].cpu().flatten()
+                        ids_cpu = torch.cat([first.cpu().flatten(), self.ring_buf[:step + 1].cpu().flatten()])
                         text = self.tk.decode(ids_cpu, skip_special_tokens=False)
                         on_progress(step + 1, text, time.time() - t_first)
             n = step + 1
@@ -412,7 +430,25 @@ class CancelCriteria:
     def __call__(self, input_ids, scores, **kw):
         return bool(ST.get("cancel"))
 
-def run_job(job_id, src_path):
+def _dedupe_attrs(svg):
+    """清洗模型偶发的 invalid XML: 剥离泄漏的 <!--...> 碎块 + 去重同名属性"""
+    svg = re.sub(r"<!--\s*[^>]*>", " ", svg)      # 模型把注释碎片混进标签
+    svg = re.sub(r"<\|[^|]*\|>", "", svg)          # 特殊 token 残留
+    def fix_tag(m):
+        tag = m.group(0)
+        name_end = re.match(r"<[a-zA-Z][\w:.-]*", tag)
+        head = name_end.group(0)
+        seen, out = set(), [head]
+        for am in re.finditer(r'([\w:.-]+)\s*=\s*("[^"]*"|\'[^\']*\')', tag[len(head):]):
+            nm = am.group(1)
+            if nm not in seen:
+                seen.add(nm)
+                out.append(am.group(0))
+        return " ".join(out) + ("/>" if tag.rstrip().endswith("/>") else ">")
+    return re.sub(r"<[a-zA-Z][^>]*>", fix_tag, svg)
+
+
+def run_job(job_id, src_path, temp=0.0):
     global JOB_DIR
     job_dir = UPLOADS / job_id
     job_dir.mkdir(exist_ok=True)
@@ -454,6 +490,7 @@ def run_job(job_id, src_path):
         if ENGINE["ok"]:
             # CUDA Graph 引擎路径
             eng = ENGINE["engine"]
+            PARTIAL["text"] = ""; PARTIAL["closed"] = False
             def on_progress(n, text, dt):
                 on_progress._t0_done = getattr(on_progress, "_t0_done", False)
                 with LOCK:
@@ -462,6 +499,8 @@ def run_job(job_id, src_path):
                     ST["svg_closed"] = "</svg>" in text
                     ST["path_count"] = len(re.findall(r"<path[\s>]", text))
                     ST["text_count"] = len(re.findall(r"<text[\s>]", text))
+                    PARTIAL["text"] = text
+                    PARTIAL["closed"] = "</svg>" in text
                     if not on_progress._t0_done:
                         ST["decode_t0"] = time.time() - dt
                         ST["stage"] = "decode"
@@ -474,7 +513,8 @@ def run_job(job_id, src_path):
                 text, dec_s, ntok, gen_ids, cancelled = eng.generate(
                     input_ids, kwargs.get("images"), kwargs.get("images_seq_mask"),
                     kwargs.get("images_spatial_crop"),
-                    on_progress=on_progress, cancel_fn=lambda: bool(ST.get("cancel")))
+                    on_progress=on_progress, cancel_fn=lambda: bool(ST.get("cancel")),
+                    temp=temp)
                 set_state(_decode_end=time.time(), _engine_cancelled=cancelled,
                           stage="post")
                 return torch.cat([input_ids, gen_ids.view(1, -1).to(input_ids.device)], dim=1)
@@ -513,17 +553,38 @@ def run_job(job_id, src_path):
 
         t1 = time.time()
         set_state(stage="post", _decode_end=t1)
+        raw = re.sub(r"<\|[^|]*\|>", "", raw or "")   # 清洗模型偶发泄漏的特殊 token
+        m = re.search(r"<svg\b.*?</svg>", raw or "", re.DOTALL)
+        truncated = False
+        if m is None and raw and "<svg" in raw:
+            # 生成达到 token 上限被截断: 截到最后一个完整元素, 补 </svg> 闭合
+            cut = raw.rfind(">")
+            if cut > 0:
+                raw = raw[: cut + 1] + "\n</svg>"
+                truncated = True
         m = re.search(r"<svg\b.*?</svg>", raw or "", re.DOTALL)
         if m is None:
             (RESULTS / "current.txt").write_text(raw or "", encoding="utf-8")
             raise RuntimeError("SVG 不完整,已保存原始输出 current.txt")
         svg = m.group()
-        ElementTree.fromstring(svg)
+        parse_warn = None
+        try:
+            ElementTree.fromstring(svg)
+        except Exception as pe:
+            # 模型偶发输出轻微不合法(如重复属性): 尝试去重同名属性后重解析
+            fixed = _dedupe_attrs(svg)
+            try:
+                ElementTree.fromstring(fixed)
+                svg = fixed
+            except Exception:
+                parse_warn = str(pe)
+                (RESULTS / "current.txt").write_text(raw or "", encoding="utf-8")
         out = RESULTS / "current.svg"
         out.write_text(svg, encoding="utf-8")
         set_state(svg_closed=True,
                   path_count=len(re.findall(r"<path[\s>]", svg)),
-                  text_count=len(re.findall(r"<text[\s>]", svg)))
+                  text_count=len(re.findall(r"<text[\s>]", svg)),
+                  truncated=truncated, parse_warning=parse_warn)
         cancelled = bool(ST.get("cancel")) or bool(ST.get("_engine_cancelled"))
         set_state(stage="done", total_sec=round(time.time() - t0, 2),
                   status="cancelled" if cancelled else "done")
@@ -545,10 +606,12 @@ def snapshot():
     tokens = d["tokens"]
     if d["status"] in ("running", "post") and d.get("decode_t0"):
         dt = now - ST.get("_tps_t0", 0)
-        if dt >= 1.0:
-            d["tps_now"] = round(max(0, tokens - ST.get("_tps_last", 0)) / dt, 1)
+        if dt >= 0.6:
+            v = round(max(0, tokens - ST.get("_tps_last", 0)) / dt, 1)
             with LOCK:
+                ST["tps_now"] = v
                 ST["_tps_t0"] = now; ST["_tps_last"] = tokens
+        d["tps_now"] = ST.get("tps_now", 0)
         dt_all = now - ST.get("decode_t0", now)
         d["tps_avg"] = round(tokens / max(dt_all, 0.001), 1)
         d["decode_sec"] = round(now - ST.get("decode_t0", now), 2)
@@ -613,6 +676,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"name": "baidu/Unlimited-SVG", "dtype": "bf16",
                                "base": 2048, "vision_tokens": 1024,
                                "max_new_tokens": 30000, "loaded": ST["model_loaded"]})
+        if path == "/api/partial":
+            return self._json({"text": PARTIAL.get("text") or "", "closed": PARTIAL.get("closed", False)})
         if path == "/api/input":
             p = UPLOADS / (ST.get("job_id") or "x") / "input.png"
             return self._file(p)
@@ -654,6 +719,14 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(length)
             name = "image.png"
             content = None
+            job_temp = 0.0
+            for part in body.split(b"--" + boundary):
+                if b"filename=" not in part and b'name="temp"' in part and b"\r\n\r\n" in part:
+                    _, _, payload = part.partition(b"\r\n\r\n")
+                    try:
+                        job_temp = float(payload.strip().split(b"\r\n")[0].decode("utf-8", "ignore"))
+                    except Exception:
+                        job_temp = 0.0
             for part in body.split(b"--" + boundary):
                 if b"filename=" in part and b"\r\n\r\n" in part:
                     head, _, payload = part.partition(b"\r\n\r\n")
@@ -668,8 +741,8 @@ class Handler(BaseHTTPRequestHandler):
             src = UPLOADS / f"src_{job_id}_{name}"
             src.write_bytes(content)
             JOB_DIR = UPLOADS / job_id
-            threading.Thread(target=run_job, args=(job_id, src), daemon=True).start()
-            return self._json({"ok": True, "job": job_id})
+            threading.Thread(target=run_job, args=(job_id, src, job_temp), daemon=True).start()
+            return self._json({"ok": True, "job": job_id, "temp": job_temp})
         self._json({"error": "not found"}, 404)
 
 if __name__ == "__main__":

@@ -15,3 +15,7 @@ ui/node_modules/
 # Experiment outputs
 bench_input.png
 ui/dist/
+
+# local-only Chinese-named launchers (habit compatibility, not published)
+转绘.bat
+转绘工作台.bat

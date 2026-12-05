@@ -39,10 +39,10 @@ def _attn_split_kernel(
     m_kv = offs_kv <= pos
     kp = k_cache_ptr + h * MAXL * HD + offs_kv[:, None] * HD + tl.arange(0, HD)[None, :]
     kt = tl.load(kp, mask=m_kv[:, None], other=0.0).to(tl.float32)
-    scores = tl.sum(kt * q[None, :], axis=1) * sk
+    scores = (tl.sum(kt * q[None, :], axis=1) * sk).to(tl.bfloat16).to(tl.float32)  # 对齐官方 eager: 分数 bf16 舍入
     scores = tl.where(m_kv, scores, float("-inf"))
     m_blk = tl.max(scores, axis=0)
-    p = tl.where(m_kv, tl.exp(scores - m_blk), 0.0)
+    p = tl.where(m_kv, tl.exp(scores - m_blk), 0.0).to(tl.bfloat16).to(tl.float32)  # 对齐官方 eager: 概率 bf16 舍入
     vp = v_cache_ptr + h * MAXL * HD + offs_kv[:, None] * HD + tl.arange(0, HD)[None, :]
     vt = tl.load(vp, mask=m_kv[:, None], other=0.0).to(tl.float32)
     acc = tl.sum(p[:, None] * vt, axis=0) * sv

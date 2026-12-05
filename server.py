@@ -110,8 +110,8 @@ class GraphEngine:
             layer.self_attn.forward = self._make_attn_fwd(layer.self_attn, self.cp_buf, self.mask_buf)
 
     def _make_attn_fwd(self, attn, cp_buf, mask_buf):
-        # prefill (q_len>1) 走原 sdpa; decode 走内核管线; 引擎失败时此 fwd 也可独立完成解码 (回退)
-        orig = LlamaSdpaAttention.forward
+        # prefill (q_len>1) 走原 sdpa/eager; decode 走内核管线; 引擎失败时此 fwd 也可独立完成解码 (回退)
+        orig = type(attn).forward
         def fwd(self_attn, hidden_states, attention_mask=None, position_ids=None,
                 past_key_value=None, output_attentions=False, use_cache=False, **kw):
             if hidden_states.shape[1] != 1:
@@ -312,7 +312,7 @@ def load_model():
     mha_mod._prepare_4d_causal_attention_mask = _prepare4d_patch
     model = cls.from_pretrained(
         model_path, trust_remote_code=False, use_safetensors=True,
-        torch_dtype=torch.bfloat16, attn_implementation="sdpa", **options,
+        torch_dtype=torch.bfloat16, attn_implementation="eager", **options,
     ).eval().cuda()
     MODEL["model"] = model
     MODEL["tokenizer"] = tokenizer
@@ -631,8 +631,8 @@ def run_job(job_id, src_path, temp=0.0, mode="whole"):
                         on_progress=_tile_progress, cancel_fn=lambda: bool(ST.get("cancel")),
                         temp=temp)
                     return torch.cat([input_ids, gen_ids.view(1, -1).to(input_ids.device)], dim=1)
-                best = ""
-                for attempt in range(2):
+                best, best_score = "", -1
+                for attempt in range(5 if temp > 0 else 1):
                     set_state(cancel=False)
                     model.generate = _tile_gen
                     try:
@@ -650,10 +650,12 @@ def run_job(job_id, src_path, temp=0.0, mode="whole"):
                         mm = re.search(r"<svg\b.*?</svg>", raw_k, re.DOTALL)
                     if mm:
                         cand, ok = _salvage_parse(_repair_tags(_dedupe_attrs(mm.group())))
-                        if ok:
-                            best = cand
-                            break          # 该分片已可渲染, 通过
-                        best = best or ""  # 无法救回则不采用 (保证合成图可渲染)
+                        npth = len(re.findall(r"<path[\s>]", cand))
+                        if ok and npth >= 8:
+                            best, best_score = cand, npth
+                            break              # 该分片健康, 通过
+                        if ok and npth > best_score:
+                            best, best_score = cand, npth   # 保底: 保留最健康的一次
                 tile_texts.append(best)
             raw = _merge_tiles(tile_texts)
             set_state(stage="post", _decode_end=time.time(), cancel=False)

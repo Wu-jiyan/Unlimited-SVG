@@ -700,7 +700,8 @@ def run_job(job_id, src_path, temp=0.0, mode="whole"):
             # 退化检测: 特殊 token 循环(如 "2,2,2" / <|begin|> 重复) → 自动切官方路径重试
             degenerate = (len(re.findall(r"<[\uff5c|][^>]*[\uff5c|]>", raw or "")) > 3
                           or (raw or "").count("</s>") > 3
-                          or (raw or "").count("<s>") > 3)
+                          or (raw or "").count("<s>") > 3
+                          or (len(raw or "") > 2000 and "<path" not in (raw or "")))
             if degenerate:
                 set_state(status="running", stage="encode", note="引擎输出退化, 已切换官方路径重试(较慢, 约 5 分钟), 请耐心等待")
                 print("[engine] degenerate output detected, retrying via official eager path", flush=True)

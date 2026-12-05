@@ -41,10 +41,17 @@ A single-machine workbench built on top of the official release: a web UI, a cus
 
 | | stock `infer_hf.py` (fp32 eager) | this fork (bf16 + Triton kernels + CUDA Graph) |
 |---|---|---|
-| decode | ~12-14 s / image | **0.70 s / image** |
-| generation speed | ~90-100 tok/s | **~549 tok/s** |
-| VRAM | ~20+ GB (fp32 bug) | **14.4 GB** (fp8 KV + fp8 experts) |
-| end-to-end per image | ~25 s | **~1.5 s** |
+| decode (simple images) | ~12-14 s / image | **~0.7 s / image** |
+| generation speed | ~90-100 tok/s | **440-490 tok/s (engine), 43.7 tok/s (official fallback)** |
+| VRAM | ~20+ GB (fp32 bug) | **~14 GB** |
+| end-to-end per image | ~25 s | **~1.5-40 s depending on mode** |
+
+**Generation modes** (selectable in the UI):
+- `whole` (engine): CUDA-Graph + Triton kernels, ~440-490 tok/s — fast path for portraits/simple art; auto-detects degenerate output and retries via the official path
+- `tiles`: 2×2 quadrant generation + merge — finest detail, per-tile validation/salvage
+- `official`: native eager numerics — the reference-quality path (~5.5 min/image), used automatically when the engine output degenerates
+
+**Fixed: the 8192 attention-coverage wall** — the flash-decoding split grid was still `(10, 32)` while `S=64` was passed as a constexpr, so KV slots 8192..16383 were never read: long generations broke into garbage at ~7800 tokens. Grid corrected to `(10, 64)`; full 16384-slot coverage verified against the torch reference at pos 7800/9000/12000 (err ~6e-5).
 
 **Highlights**
 - **Web workbench UI** (Vue3 + Naive UI): stage stepper, live token stream, VRAM/GPU meters, cancel — `workbench.bat` one-click launch.

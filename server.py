@@ -502,6 +502,20 @@ def _salvage_parse(svg):
         return cur, False
 
 
+_PATH_D_OK = re.compile(r"^[MmLlHhVvCcSsQqTtAaZz0-9.,\s\-eE+]*$")
+
+
+def _clean_paths(svg):
+    """剔除 d 路径语法非法的 <path> 标签 (模型偶发输出不可渲染的路径)"""
+    def chk(m):
+        tag = m.group(0)
+        d = re.search(r'd="([^"]*)"', tag)
+        if d and not _PATH_D_OK.match(d.group(1)):
+            return ""
+        return tag
+    return re.sub(r"<path\b[^>]*>", chk, svg)
+
+
 def _merge_tiles(texts, grid=2, tile=1024, total=2048):
     """分片 SVG 合成: 每片坐标平移到所属象限, id 加前缀防串"""
     parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">'
@@ -649,13 +663,14 @@ def run_job(job_id, src_path, temp=0.0, mode="whole"):
                         raw_k = (raw_k or "")[:cut + 1] + "\n</svg>" if cut > 0 else ""
                         mm = re.search(r"<svg\b.*?</svg>", raw_k, re.DOTALL)
                     if mm:
-                        cand, ok = _salvage_parse(_repair_tags(_dedupe_attrs(mm.group())))
+                        cand, ok = _salvage_parse(_clean_paths(_repair_tags(_dedupe_attrs(mm.group()))))
                         npth = len(re.findall(r"<path[\s>]", cand))
-                        if ok and npth >= 8:
-                            best, best_score = cand, npth
-                            break              # 该分片健康, 通过
-                        if ok and npth > best_score:
-                            best, best_score = cand, npth   # 保底: 保留最健康的一次
+                        nfill = len(re.findall(r'<path[^>]*fill="(?!none)[^"]*"', cand))
+                        if ok and npth >= 8 and nfill >= 4:
+                            best, best_score = cand, npth + nfill * 2
+                            break              # 该分片健康(有路径且有填充色块), 通过
+                        if ok and npth + nfill * 2 > best_score:
+                            best, best_score = cand, npth + nfill * 2   # 保底: 保留最健康的一次
                 tile_texts.append(best)
             raw = _merge_tiles(tile_texts)
             set_state(stage="post", _decode_end=time.time(), cancel=False)

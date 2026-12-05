@@ -146,7 +146,7 @@ class GraphEngine:
             ek._kv_quant_update_kernel[(10,)](
                 self.ok_buf, v, self.k_s[i], self.v_s[i], self.kc[i], self.vc[i],
                 self.cp_buf, NH=10, HD=128, MAXL=self.max_len)
-            ek._attn_split_kernel[(10, 32)](
+            ek._attn_split_kernel[(10, 64)](
                 self.oq_buf, self.kc[i], self.vc[i], self.pos_buf,
                 self.k_s[i], self.v_s[i], self.p_m, self.p_l, self.p_acc,
                 HD=128, MAXL=self.max_len, S=64, BKV=256)
@@ -226,14 +226,9 @@ class GraphEngine:
                 use_cache=True, return_dict=False)
             first = out[0][0, -1].argmax().view(1, 1)
             for i in range(len(dyn.key_cache)):
-                k = dyn.key_cache[i][0]          # (10, L, 128) bf16 (已 rope)
-                v = dyn.value_cache[i][0]
-                sk = k.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-6).float() / 448.0
-                sv = v.abs().amax(dim=(1, 2), keepdim=True).clamp_min(1e-6).float() / 448.0
-                self.k_s[i] = sk.view(10)
-                self.v_s[i] = sv.view(10)
-                self.kc[i][:, :L, :] = ((k.float() / sk).clamp(-448, 448)).to(self.kc.dtype)
-                self.vc[i][:, :L, :] = ((v.float() / sv).clamp(-448, 448)).to(self.vc.dtype)
+                # 直接 bf16 拷贝 (无缩放/截断): 消除 fp8 时代残留的数值失真
+                self.kc[i][:, :L, :] = dyn.key_cache[i][0].to(self.kc.dtype)
+                self.vc[i][:, :L, :] = dyn.value_cache[i][0].to(self.vc.dtype)
             del dyn, out   # 预填充瞬态(KV 0.5GB + logits 0.27GB)提前释放, 让 empty_cache 能归还
             st = torch.cuda.memory_stats()
             print(f"[mem] after prefill: alloc={st.get('allocated_bytes.all.current', 0) >> 20}MB "
@@ -703,7 +698,9 @@ def run_job(job_id, src_path, temp=0.0, mode="whole"):
             finally:
                 model.generate = MODEL["orig_generate"]
             # 退化检测: 特殊 token 循环(如 "2,2,2" / <|begin|> 重复) → 自动切官方路径重试
-            degenerate = len(re.findall(r"<[\uff5c|][^>]*[\uff5c|]>", raw or "")) > 3
+            degenerate = (len(re.findall(r"<[\uff5c|][^>]*[\uff5c|]>", raw or "")) > 3
+                          or (raw or "").count("</s>") > 3
+                          or (raw or "").count("<s>") > 3)
             if degenerate:
                 set_state(status="running", stage="encode", note="引擎输出退化, 已切换官方路径重试(较慢, 约 5 分钟), 请耐心等待")
                 print("[engine] degenerate output detected, retrying via official eager path", flush=True)
@@ -726,7 +723,7 @@ def run_job(job_id, src_path, temp=0.0, mode="whole"):
                             crop_mode=False, eval_mode=True,
                         )
                 finally:
-                    model.generate = orig_generate
+                    model.generate = MODEL["orig_generate"]
         else:
             # eager 回退路径 (原 generate + 轻量流式)
             streamer = CountStreamer(tokenizer)

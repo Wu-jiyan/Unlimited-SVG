@@ -480,6 +480,33 @@ def _dedupe_attrs(svg):
     return re.sub(r"<[a-zA-Z][^>]*>", fix_tag, svg)
 
 
+def _salvage_parse(svg):
+    """逐标签裁剪直到可解析: 删除解析报错行的标签, 末尾用标签栈补齐, 保留合法内容"""
+    lines = svg.split("\n")
+    cur = svg
+    for _ in range(max(32, len(lines))):
+        try:
+            ElementTree.fromstring(cur)
+            return cur, True
+        except Exception as e:
+            mm = re.search(r"line (\d+)", str(e))
+            if not mm:
+                break
+            n = int(mm.group(1))
+            if n < 1 or n > len(lines):
+                break
+            if n - 1 == 0:
+                break                     # 保留 <svg> 开标签行
+            del lines[n - 1]
+            cur = "\n".join(lines)
+    fixed = _repair_tags(cur)             # 补齐未闭合标签
+    try:
+        ElementTree.fromstring(fixed)
+        return fixed, True
+    except Exception:
+        return cur, False
+
+
 def _merge_tiles(texts, grid=2, tile=1024, total=2048):
     """分片 SVG 合成: 每片坐标平移到所属象限, id 加前缀防串"""
     parts = ['<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">'
@@ -627,13 +654,11 @@ def run_job(job_id, src_path, temp=0.0, mode="whole"):
                         raw_k = (raw_k or "")[:cut + 1] + "\n</svg>" if cut > 0 else ""
                         mm = re.search(r"<svg\b.*?</svg>", raw_k, re.DOTALL)
                     if mm:
-                        cand = _repair_tags(_dedupe_attrs(mm.group()))
-                        try:
-                            ElementTree.fromstring(cand)
+                        cand, ok = _salvage_parse(_repair_tags(_dedupe_attrs(mm.group())))
+                        if ok:
                             best = cand
-                            break          # 该分片清洗后合法, 通过
-                        except Exception:
-                            best = best or mm.group()
+                            break          # 该分片已可渲染, 通过
+                        best = best or ""  # 无法救回则不采用 (保证合成图可渲染)
                 tile_texts.append(best)
             raw = _merge_tiles(tile_texts)
             set_state(stage="post", _decode_end=time.time(), cancel=False)
@@ -746,8 +771,8 @@ def run_job(job_id, src_path, temp=0.0, mode="whole"):
         try:
             ElementTree.fromstring(svg)
         except Exception as pe:
-            # 模型偶发输出轻微不合法(如重复属性): 尝试去重同名属性后重解析
-            fixed = _repair_tags(_dedupe_attrs(svg))
+            # 模型偶发输出轻微不合法: 清洗 + 逐行裁掉坏标签, 保证浏览器完整渲染
+            fixed, _ok = _salvage_parse(_repair_tags(_dedupe_attrs(svg)))
             try:
                 ElementTree.fromstring(fixed)
                 svg = fixed
